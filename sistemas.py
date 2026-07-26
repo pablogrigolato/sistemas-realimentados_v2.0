@@ -20,7 +20,15 @@ _faltantes = [n for n in ("tf", "feedback", "margin", "step_response",
                           "impulse_response", "forced_response", "step_info")
               if not hasattr(control, n)]
 if _faltantes:
-    st.error(f"Tu versión de python-control ({control.__version__}) no expone: "
+    try:
+        _ver = control.__version__
+    except AttributeError:
+        try:
+            from importlib.metadata import version as _pkg_version
+            _ver = _pkg_version("control")
+        except Exception:
+            _ver = "desconocida"
+    st.error(f"Tu versión de python-control ({_ver}) no expone: "
              f"{', '.join(_faltantes)}. Actualizá con `pip install -U control`.")
     st.stop()
 
@@ -71,17 +79,20 @@ def polos_lazo_cerrado(num, den, K):
 
 
 def clasificar_estabilidad(polos, tol_rel=1e-9):
-    """'estable' | 'marginal' | 'inestable'.
+    """'estable' | 'marginal' | 'inestable' | 'indefinido'.
 
     Exactamente en el K crítico los polos caen sobre el eje imaginario y el
     signo del cero numérico es arbitrario: se declara 'marginal' en una banda
-    de tolerancia en vez de decidir por redondeo.
+    de tolerancia en vez de decidir por redondeo. Sin polos (caso degenerado en
+    que el coeficiente líder se anula) el concepto no aplica.
     """
-    if len(polos) == 0:
-        return "estable"
-    escala = max(1.0, float(np.max(np.abs(polos))))
+    finitos = np.asarray(polos)
+    finitos = finitos[np.isfinite(finitos)] if finitos.size else finitos
+    if finitos.size == 0:
+        return "indefinido"
+    escala = max(1.0, float(np.max(np.abs(finitos))))
     tol = tol_rel * escala
-    max_re = float(np.max(np.real(polos)))
+    max_re = float(np.max(np.real(finitos)))
     if max_re > tol:
         return "inestable"
     if max_re > -tol:
@@ -93,23 +104,47 @@ def es_estable(num, den, K):
     return clasificar_estabilidad(polos_lazo_cerrado(num, den, K)) == "estable"
 
 
+def matriz_loci(num, den, Ks):
+    """Matriz (len(Ks) × grado) con los polos de lazo cerrado para cada K.
+
+    El grado se fija de antemano: si para algún K el coeficiente líder se anula
+    (posible cuando num y den tienen signos opuestos), np.roots devuelve menos
+    raíces y las faltantes se rellenan con NaN. Plotly las dibuja como corte de
+    la rama, que es exactamente lo que ocurre: la raíz se va al infinito.
+    """
+    grado = max(len(num), len(den)) - 1
+    M = np.full((len(Ks), max(grado, 1)), np.nan + 0j, dtype=complex)
+    for i, k in enumerate(Ks):
+        r = polos_lazo_cerrado(num, den, k)
+        if len(r):
+            M[i, :min(len(r), M.shape[1])] = r[:M.shape[1]]
+    return M
+
+
 def ordenar_ramas(loci):
     """Reordena las raíces de cada K para que las ramas queden continuas.
 
     np.roots devuelve las raíces en orden arbitrario, así que unir columnas
     directamente produce saltos entre ramas. Se empareja cada raíz con la más
-    cercana del paso anterior (asignación voraz).
+    cercana del paso anterior (asignación voraz), ignorando los NaN.
     """
     L = loci.copy()
     for i in range(1, len(L)):
         prev, act = L[i - 1], L[i].copy()
-        libres = list(range(len(act)))
-        orden = np.empty(len(act), dtype=int)
+        libres = [m for m in range(len(act)) if np.isfinite(act[m])]
+        orden = [None] * len(act)
         for j, p in enumerate(prev):
+            if not np.isfinite(p) or not libres:
+                continue
             k = min(libres, key=lambda m: abs(act[m] - p))
             orden[j] = k
             libres.remove(k)
-        L[i] = act[orden]
+        # las posiciones sin asignar reciben las raíces sobrantes, luego NaN
+        sobrantes = libres + [m for m in range(len(act)) if not np.isfinite(act[m])]
+        for j in range(len(orden)):
+            if orden[j] is None and sobrantes:
+                orden[j] = sobrantes.pop(0)
+        L[i] = np.array([act[o] if o is not None else np.nan + 0j for o in orden])
     return L
 
 
@@ -143,6 +178,21 @@ def params_polo(p):
     return wn, zeta
 
 
+# ------------------------------------------------------------------
+# Cacheo: ni los K críticos ni el lugar de raíces dependen de K, así que
+# mover el slider no vuelve a calcularlos.
+# ------------------------------------------------------------------
+@st.cache_data(show_spinner=False)
+def calcular_k_criticos(num_t, den_t):
+    return k_criticos(list(num_t), list(den_t))[0]
+
+
+@st.cache_data(show_spinner=False)
+def calcular_locus(num_t, den_t, k_max):
+    Ks = np.concatenate([[0.0], np.logspace(-3, np.log10(max(k_max, 1e-2)), 500)])
+    return Ks, ordenar_ramas(matriz_loci(list(num_t), list(den_t), Ks))
+
+
 BASE_LAYOUT = dict(paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
                    margin=dict(l=50, r=20, t=40, b=45), hovermode="closest")
 AX = dict(gridcolor="rgba(128,128,128,0.25)", zerolinecolor="rgba(128,128,128,0.5)")
@@ -155,11 +205,29 @@ num_str = st.sidebar.text_input("Numerador (coef. en orden descendente)", value=
 den_str = st.sidebar.text_input("Denominador (coef. en orden descendente)", value="1, 6, 11, 6")
 
 st.sidebar.header("Ganancia")
-K = st.sidebar.slider("K", 0.0, 200.0, 1.0, step=0.1)
-K_exacto = st.sidebar.number_input("K (valor exacto)", min_value=0.0, max_value=1e6,
-                                   value=float(K), step=0.1, format="%.4f",
-                                   help="Permite ir más allá del rango del slider.")
-K = float(K_exacto)
+# Slider y campo numérico comparten un único valor en session_state. Sin este
+# enlace son dos widgets independientes que se sobrescriben entre sí: mover el
+# slider descartaba el valor tipeado y viceversa.
+if "K_val" not in st.session_state:
+    st.session_state.K_val = 1.0
+
+
+def _k_desde_slider():
+    st.session_state.K_val = st.session_state.K_slider
+
+
+def _k_desde_campo():
+    st.session_state.K_val = st.session_state.K_num
+
+
+st.sidebar.slider("K", 0.0, 200.0, key="K_slider",
+                  value=min(float(st.session_state.K_val), 200.0),
+                  step=0.1, on_change=_k_desde_slider)
+st.sidebar.number_input("K (valor exacto)", min_value=0.0, max_value=1e6, key="K_num",
+                        value=float(st.session_state.K_val), step=0.1, format="%.4f",
+                        on_change=_k_desde_campo,
+                        help="Permite ir más allá del rango del slider.")
+K = float(st.session_state.K_val)
 
 st.sidebar.header("Rango de frecuencia")
 w_min = st.sidebar.number_input("ω mín (rad/s)", value=1e-2, min_value=1e-9, format="%.4g")
@@ -202,18 +270,21 @@ except Exception as e:
     st.stop()
 
 L = G * K                                   # lazo abierto realmente realimentado
-T = feedback(L, 1) if K > 0 else None       # lazo cerrado
 
 polos_G = np.atleast_1d(G.poles())
 ceros_G = np.atleast_1d(G.zeros())
 polos_T = polos_lazo_cerrado(num, den, K)
+
+# El lazo es idénticamente nulo si K = 0 o si el numerador es cero: no hay
+# realimentación que analizar y la respuesta en frecuencia carece de sentido.
+lazo_nulo = (K == 0.0) or all(c == 0.0 for c in num)
 
 # ==================================================================
 # Estabilidad y márgenes
 # ==================================================================
 estado = clasificar_estabilidad(polos_T)
 estable = (estado == "estable")
-cruces, ks_scan, est_scan = k_criticos(num, den)
+cruces = calcular_k_criticos(tuple(num), tuple(den))
 
 try:
     gm, pm, wg, wp = margin(L)
@@ -224,17 +295,18 @@ try:
 except Exception:
     gm = pm = wg = wp = None
 
-ETIQUETA_ESTADO = {"estable": "ESTABLE", "marginal": "MARGINAL", "inestable": "INESTABLE"}
+ETIQUETA_ESTADO = {"estable": "ESTABLE", "marginal": "MARGINAL",
+                   "inestable": "INESTABLE", "indefinido": "INDEFINIDO"}
 st.subheader("Estado del sistema")
 m1, m2, m3, m4, m5 = st.columns(5)
 m1.metric("Lazo cerrado", ETIQUETA_ESTADO[estado],
-          f"máx Re(polo) = {np.max(np.real(polos_T)):+.4f}" if len(polos_T) else "—",
+          f"máx Re(polo) = {np.max(np.real(polos_T)):+.4f}" if len(polos_T) else "sin polos",
           delta_color="normal" if estado == "estable" else "inverse")
 m2.metric("Margen de ganancia",
-          f"{20*np.log10(gm):.2f} dB" if (gm and gm > 0) else "∞",
-          f"ωg = {wg:.4g} rad/s" if wg else "sin cruce de −180°")
+          f"{20*np.log10(gm):.2f} dB" if (gm is not None and gm > 0) else "∞",
+          f"ωg = {wg:.4g} rad/s" if wg is not None else "sin cruce de −180°")
 m3.metric("Margen de fase", f"{pm:.2f}°" if pm is not None else "∞",
-          f"ωp = {wp:.4g} rad/s" if wp else "sin cruce de 0 dB")
+          f"ωp = {wp:.4g} rad/s" if wp is not None else "sin cruce de 0 dB")
 if cruces:
     k_txt = ", ".join(f"{k:.4g}" for k, _ in cruces)
     m4.metric("K crítico", k_txt, cruces[0][1])
@@ -242,7 +314,20 @@ else:
     m4.metric("K crítico", "—", "sin cambios en 1e-3…1e4")
 m5.metric("K actual", f"{K:.4g}")
 
-if estado == "inestable":
+if lazo_nulo:
+    st.info(
+        "**Lazo abierto nulo** (K = 0 o numerador cero): no hay realimentación efectiva. "
+        "Bode y Nyquist no tienen sentido en esta condición; el lugar de raíces sí, y su "
+        "punto de partida son los polos de G(s)."
+    )
+elif estado == "indefinido":
+    st.warning(
+        "**Caso degenerado.** Con este K el coeficiente líder de den(s) + K·num(s) se "
+        "anula y el polinomio característico pierde grado: una raíz se va al infinito y "
+        "la estabilidad no queda definida. Ocurre cuando el numerador y el denominador "
+        "tienen coeficientes líderes de signo opuesto."
+    )
+elif estado == "inestable":
     st.error(
         "**El lazo cerrado es inestable con este K.** Polos en el semiplano derecho: "
         + ", ".join(f"{p:.4g}" for p in polos_T if np.real(p) > 0)
@@ -280,74 +365,90 @@ tabs = st.tabs(["📈 Bode", "🌀 Nyquist", "🌱 Lugar de raíces",
 # ------------------------------------------------------------------
 with tabs[0]:
     st.subheader(f"Diagrama de Bode de L(s) = {K:.4g}·G(s)")
-    figb = make_subplots(rows=2, cols=1, shared_xaxes=True, vertical_spacing=0.08,
-                         subplot_titles=("Magnitud", "Fase"))
-    figb.add_trace(go.Scatter(x=w, y=mag_db, mode="lines", name="|L| (dB)",
-                              line=dict(color="#22a884", width=2),
-                              hovertemplate="ω = %{x:.4g}<br>%{y:.2f} dB<extra></extra>"), 1, 1)
-    figb.add_trace(go.Scatter(x=w, y=fase_deg, mode="lines", name="∠L (°)",
-                              line=dict(color="#e69f00", width=2),
-                              hovertemplate="ω = %{x:.4g}<br>%{y:.2f}°<extra></extra>"), 2, 1)
-    figb.add_hline(y=0, row=1, col=1, line=dict(color="#888", dash="dash", width=1))
-    figb.add_hline(y=-180, row=2, col=1, line=dict(color="#888", dash="dash", width=1))
+    if lazo_nulo:
+        st.info("Con el lazo abierto nulo la magnitud es −∞ dB en todo el rango: "
+                "no hay nada que graficar. Subí K por encima de cero.")
+    else:
+        figb = make_subplots(rows=2, cols=1, shared_xaxes=True, vertical_spacing=0.08,
+                             subplot_titles=("Magnitud", "Fase"))
+        figb.add_trace(go.Scatter(x=w, y=mag_db, mode="lines", name="|L| (dB)",
+                                  line=dict(color="#22a884", width=2),
+                                  hovertemplate="ω = %{x:.4g}<br>%{y:.2f} dB<extra></extra>"), 1, 1)
+        figb.add_trace(go.Scatter(x=w, y=fase_deg, mode="lines", name="∠L (°)",
+                                  line=dict(color="#e69f00", width=2),
+                                  hovertemplate="ω = %{x:.4g}<br>%{y:.2f}°<extra></extra>"), 2, 1)
+        figb.add_hline(y=0, row=1, col=1, line=dict(color="#888", dash="dash", width=1))
+        figb.add_hline(y=-180, row=2, col=1, line=dict(color="#888", dash="dash", width=1))
 
-    if wp is not None:      # cruce de ganancia: donde se mide el margen de fase
-        figb.add_vline(x=wp, line=dict(color="#7ad151", dash="dot", width=1.5))
-        figb.add_annotation(x=np.log10(wp), y=-180 + (pm or 0), row=2, col=1,
-                            text=f"PM = {pm:.1f}°", showarrow=True, arrowhead=2,
-                            font=dict(color="#7ad151", size=11), ax=30, ay=-25)
-    if wg is not None:      # cruce de fase: donde se mide el margen de ganancia
-        figb.add_vline(x=wg, line=dict(color="#d62728", dash="dot", width=1.5))
-        gm_db = 20 * np.log10(gm) if (gm and gm > 0) else None
-        if gm_db is not None:
-            figb.add_annotation(x=np.log10(wg), y=-gm_db, row=1, col=1,
-                                text=f"GM = {gm_db:.1f} dB", showarrow=True, arrowhead=2,
-                                font=dict(color="#d62728", size=11), ax=30, ay=-25)
+        if wp is not None:      # cruce de ganancia: donde se mide el margen de fase
+            figb.add_vline(x=wp, line=dict(color="#7ad151", dash="dot", width=1.5))
+            figb.add_annotation(x=np.log10(wp), y=-180 + (pm or 0), row=2, col=1,
+                                text=f"PM = {pm:.1f}°", showarrow=True, arrowhead=2,
+                                font=dict(color="#7ad151", size=11), ax=30, ay=-25)
+        if wg is not None:      # cruce de fase: donde se mide el margen de ganancia
+            figb.add_vline(x=wg, line=dict(color="#d62728", dash="dot", width=1.5))
+            gm_db = 20 * np.log10(gm) if (gm is not None and gm > 0) else None
+            if gm_db is not None:
+                figb.add_annotation(x=np.log10(wg), y=-gm_db, row=1, col=1,
+                                    text=f"GM = {gm_db:.1f} dB", showarrow=True, arrowhead=2,
+                                    font=dict(color="#d62728", size=11), ax=30, ay=-25)
 
-    figb.update_xaxes(type="log", title_text="ω (rad/s)", row=2, col=1, **AX)
-    figb.update_xaxes(type="log", row=1, col=1, **AX)
-    figb.update_yaxes(title_text="dB", row=1, col=1, **AX)
-    figb.update_yaxes(title_text="grados", row=2, col=1, **AX)
-    figb.update_layout(height=620, showlegend=False, **BASE_LAYOUT)
-    st.plotly_chart(figb, use_container_width=True, config={"displaylogo": False})
-    st.caption("El margen de ganancia se mide donde la fase cruza −180°; el de fase, "
-               "donde la magnitud cruza 0 dB. Ambos se calculan sobre L(s) = K·G(s), "
-               "por lo que cambian al mover K.")
+        figb.update_xaxes(type="log", title_text="ω (rad/s)", row=2, col=1, **AX)
+        figb.update_xaxes(type="log", row=1, col=1, **AX)
+        figb.update_yaxes(title_text="dB", row=1, col=1, **AX)
+        figb.update_yaxes(title_text="grados", row=2, col=1, **AX)
+        figb.update_layout(height=620, showlegend=False, **BASE_LAYOUT)
+        st.plotly_chart(figb, use_container_width=True, config={"displaylogo": False})
+        st.caption("El margen de ganancia se mide donde la fase cruza −180°; el de fase, "
+                   "donde la magnitud cruza 0 dB. Ambos se calculan sobre L(s) = K·G(s), "
+                   "por lo que cambian al mover K.")
+        if int(np.sum(np.real(polos_G) > 0)) > 0:
+            st.warning(
+                "G(s) tiene polos en el semiplano derecho. En ese caso el margen de "
+                "ganancia **no** se lee como «cuánto puedo subir K antes de inestabilizar»: "
+                "la inestabilidad aparece al *bajar* K, así que un GM negativo puede "
+                "convivir con un lazo cerrado perfectamente estable. Usá el criterio de "
+                "Nyquist o el K crítico para decidir."
+            )
 
 # ------------------------------------------------------------------
 # TAB 1 — Nyquist
 # ------------------------------------------------------------------
 with tabs[1]:
     st.subheader(f"Diagrama de Nyquist de L(s) = {K:.4g}·G(s)")
-    fign = go.Figure()
-    fign.add_trace(go.Scatter(x=H.real, y=H.imag, mode="lines", name="ω > 0",
-                              line=dict(color="#22a884", width=2),
-                              customdata=w,
-                              hovertemplate="ω = %{customdata:.4g}<br>%{x:.3f} %{y:+.3f}j<extra></extra>"))
-    fign.add_trace(go.Scatter(x=H.real, y=-H.imag, mode="lines", name="ω < 0 (conjugado)",
-                              line=dict(color="#22a884", width=1.5, dash="dash"), opacity=0.6,
-                              hoverinfo="skip"))
-    th = np.linspace(0, 2 * np.pi, 400)
-    fign.add_trace(go.Scatter(x=np.cos(th), y=np.sin(th), mode="lines", name="|L| = 1",
-                              line=dict(color="#888", width=1, dash="dot"), hoverinfo="skip"))
-    fign.add_trace(go.Scatter(x=[-1], y=[0], mode="markers+text", name="punto −1",
-                              marker=dict(color="#d62728", size=12, symbol="x"),
-                              text=["−1"], textposition="bottom center"))
+    if lazo_nulo:
+        st.info("Con el lazo abierto nulo el trazo de Nyquist colapsa en el origen: "
+                "no puede rodear el punto −1. Subí K por encima de cero.")
+    else:
+        fign = go.Figure()
+        fign.add_trace(go.Scatter(x=H.real, y=H.imag, mode="lines", name="ω > 0",
+                                  line=dict(color="#22a884", width=2),
+                                  customdata=w,
+                                  hovertemplate="ω = %{customdata:.4g}<br>%{x:.3f} %{y:+.3f}j<extra></extra>"))
+        fign.add_trace(go.Scatter(x=H.real, y=-H.imag, mode="lines", name="ω < 0 (conjugado)",
+                                  line=dict(color="#22a884", width=1.5, dash="dash"), opacity=0.6,
+                                  hoverinfo="skip"))
+        th = np.linspace(0, 2 * np.pi, 400)
+        fign.add_trace(go.Scatter(x=np.cos(th), y=np.sin(th), mode="lines", name="|L| = 1",
+                                  line=dict(color="#888", width=1, dash="dot"), hoverinfo="skip"))
+        fign.add_trace(go.Scatter(x=[-1], y=[0], mode="markers+text", name="punto −1",
+                                  marker=dict(color="#d62728", size=12, symbol="x"),
+                                  text=["−1"], textposition="bottom center"))
 
-    lim = float(np.nanpercentile(np.abs(np.concatenate([H.real, H.imag])), 99))
-    lim = max(min(lim * 1.4, 50.0), 2.0)
-    fign.update_xaxes(title_text="Re", range=[-lim, lim], **AX)
-    fign.update_yaxes(title_text="Im", range=[-lim, lim], scaleanchor="x", scaleratio=1, **AX)
-    fign.update_layout(height=560, legend=dict(font=dict(size=10)), **BASE_LAYOUT)
-    st.plotly_chart(fign, use_container_width=True, config={"displaylogo": False})
+        lim = float(np.nanpercentile(np.abs(np.concatenate([H.real, H.imag])), 99))
+        lim = max(min(lim * 1.4, 50.0), 2.0)
+        fign.update_xaxes(title_text="Re", range=[-lim, lim], **AX)
+        fign.update_yaxes(title_text="Im", range=[-lim, lim], scaleanchor="x", scaleratio=1, **AX)
+        fign.update_layout(height=560, legend=dict(font=dict(size=10)), **BASE_LAYOUT)
+        st.plotly_chart(fign, use_container_width=True, config={"displaylogo": False})
 
-    n_rhp = int(np.sum(np.real(polos_G) > 0))
-    st.caption(
-        f"Criterio de Nyquist: Z = N + P, con P = {n_rhp} polo(s) de lazo abierto en el "
-        f"semiplano derecho. Para estabilidad el trazo debe rodear el punto −1 exactamente "
-        f"{n_rhp} vez(ces) en sentido antihorario. Estado actual del lazo cerrado: "
-        f"**{ETIQUETA_ESTADO[estado].lower()}**."
-    )
+        n_rhp = int(np.sum(np.real(polos_G) > 0))
+        st.caption(
+            f"Criterio de Nyquist: Z = N + P, con P = {n_rhp} polo(s) de lazo abierto en el "
+            f"semiplano derecho. Para estabilidad el trazo debe rodear el punto −1 exactamente "
+            f"{n_rhp} vez(ces) en sentido antihorario. Estado actual del lazo cerrado: "
+            f"**{ETIQUETA_ESTADO[estado].lower()}**."
+        )
 
 # ------------------------------------------------------------------
 # TAB 2 — Lugar de raíces
@@ -358,8 +459,7 @@ with tabs[2]:
                "Los rombos marcan la posición correspondiente al K actual.")
 
     k_max_locus = max(200.0, K * 2, (max(k for k, _ in cruces) * 2) if cruces else 0.0)
-    Ks = np.concatenate([[0.0], np.logspace(-3, np.log10(k_max_locus), 500)])
-    loci = ordenar_ramas(np.array([polos_lazo_cerrado(num, den, k) for k in Ks]))
+    Ks, loci = calcular_locus(tuple(num), tuple(den), float(k_max_locus))
 
     figr = go.Figure()
     colores = ["#22a884", "#e69f00", "#9467bd", "#d62728", "#7ad151", "#2a788e"]
